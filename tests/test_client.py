@@ -163,10 +163,21 @@ def test_an_event_that_cannot_be_encoded_does_not_drop_the_others(ingest_server)
     client.capture({"name": "circular", "input": circular})
     client.capture({"name": "clave-rara", "input": {("a", "b"): 1}})
     client.capture({"name": "no-finito", "output": float("nan")})
+    client.capture({"name": "imposible", "durationMs": float("nan")})
     client.capture({"name": "bueno-2"})
     client.shutdown()
 
-    assert [event["name"] for event in ingest_server.events()] == ["bueno-1", "bueno-2"]
+    events = ingest_server.events()
+    assert [event["name"] for event in events] == [
+        "bueno-1",
+        "circular",
+        "clave-rara",
+        "no-finito",
+        "bueno-2",
+    ]
+    assert events[1]["input"] == {"yo": "[circular]"}
+    assert events[2]["input"] == {"('a', 'b')": 1}
+    assert events[3]["output"] is None
 
 
 def test_the_queue_keeps_only_the_configured_number_of_events(ingest_server):

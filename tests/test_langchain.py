@@ -635,3 +635,252 @@ def test_a_callback_never_raises_when_the_client_fails():
     handler.on_tool_end("salida", run_id=run_id)
 
     assert handler.open_runs == 0
+
+
+def test_in_async_code_the_handler_runs_without_leaving_the_event_loop(recording_client):
+    import threading
+
+    threads: set[int] = set()
+
+    class ThreadRecordingClient:
+        def capture(self, event: dict[str, Any]) -> None:
+            threads.add(threading.get_ident())
+            recording_client.capture(event)
+
+    async def one_turn() -> int:
+        model = ScriptedModel(script=[tool_call_message(), final_message()])
+
+        @tool("consultar_saldo")
+        async def consultar_saldo_remoto(cuenta: str) -> str:
+            """Devuelve el saldo de una cuenta."""
+            return f"saldo de {cuenta}: 1500"
+
+        async def call_model(state: MessagesState) -> dict[str, Any]:
+            return {"messages": [await model.ainvoke(state["messages"])]}
+
+        def route(state: MessagesState) -> str:
+            return "tools" if state["messages"][-1].tool_calls else END
+
+        graph = StateGraph(MessagesState)
+        graph.add_node("model", call_model)
+        graph.add_node("tools", ToolNode([consultar_saldo_remoto]))
+        graph.add_edge(START, "model")
+        graph.add_conditional_edges("model", route, ["tools", END])
+        graph.add_edge("tools", "model")
+        agent = graph.compile(name="copiloto")
+        handler = LelemonCallbackHandler(client=ThreadRecordingClient())
+        await agent.ainvoke({"messages": [HumanMessage("hola")]}, config={"callbacks": [handler]})
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(one_turn())
+
+    assert sorted(event["spanType"] for event in recording_client.events) == [
+        "agent",
+        "llm",
+        "llm",
+        "tool",
+    ]
+    assert threads == {loop_thread}
+
+
+class TurnClient:
+    def __init__(self, recording_client: Any) -> None:
+        from lelemon_trace import LelemonTrace
+
+        self.client = LelemonTrace(api_key="le_test", flush_interval=60)
+        self.client.capture = recording_client.capture
+
+
+def test_several_runs_of_one_turn_share_its_trace(recording_client):
+    client = TurnClient(recording_client).client
+    turn = client.trace("copiloto", session_id="conversacion-7", input="¿saldo?")
+    handler = LelemonCallbackHandler(trace=turn)
+    classifier = ScriptedModel(script=[final_message()], model_name="us.anthropic.claude-haiku-4-5")
+    model = ScriptedModel(script=[tool_call_message(), final_message()])
+    agent = build_agent(model, [consultar_saldo])
+
+    classifier.invoke("¿es una pregunta?", config={"callbacks": [handler]})
+    agent.invoke({"messages": [HumanMessage("¿saldo?")]}, config={"callbacks": [handler]})
+    turn.end(output="El saldo es 1500.")
+
+    events = recording_client.events
+    assert {event["traceId"] for event in events} == {turn.trace_id}
+    assert [event["spanType"] for event in events] == ["llm", "llm", "tool", "llm", "agent"]
+    assert all(e["parentSpanId"] == turn.span_id for e in events[:-1])
+    assert events[-1]["spanId"] == turn.span_id
+    assert {event["sessionId"] for event in events} == {"conversacion-7"}
+    assert {event["metadata"]["_traceName"] for event in events} == {"copiloto"}
+    assert handler.open_runs == 0
+
+
+def test_content_can_be_left_out(recording_client):
+    failing = AIMessage(
+        content="",
+        tool_calls=[{"name": "falla_siempre", "args": {"motivo": "rut 1-9"}, "id": "c1"}],
+    )
+    model = ScriptedModel(script=[failing])
+    agent = build_agent(model, [falla_siempre], handle_tool_errors=False)
+    handler = LelemonCallbackHandler(client=recording_client, capture_content=False)
+
+    with pytest.raises(RuntimeError):
+        agent.invoke({"messages": [HumanMessage("dato privado")]}, config={"callbacks": [handler]})
+
+    events = recording_client.events
+    assert [event["spanType"] for event in events] == ["llm", "tool", "agent"]
+    for event in events:
+        assert "input" not in event
+        assert "output" not in event
+        assert "thinking" not in event
+    call, failed, root = events
+    assert call["model"] == "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    assert failed["name"] == "falla_siempre"
+    assert failed["errorMessage"] == "RuntimeError"
+    assert root["errorMessage"] == "RuntimeError"
+
+
+def test_chosen_run_metadata_is_copied_to_the_span(recording_client):
+    model = ScriptedModel(
+        script=[final_message()],
+        metadata={"id_del_modelo": "respaldo", "lc_source": "summarization", "otro": "no"},
+    )
+    handler = LelemonCallbackHandler(
+        client=recording_client,
+        metadata={"empresa": "demo"},
+        metadata_keys=["id_del_modelo", "lc_source", "ausente"],
+    )
+
+    model.invoke("hola", config={"callbacks": [handler]})
+
+    assert recording_client.events[0]["metadata"] == {
+        "empresa": "demo",
+        "_traceName": "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "id_del_modelo": "respaldo",
+        "lc_source": "summarization",
+    }
+
+
+def test_attached_files_are_not_sent(recording_client):
+    picture = "A" * 5000
+    message = HumanMessage(
+        content=[
+            {"type": "text", "text": "revisa esta cartola"},
+            {"type": "image", "base64": picture, "mime_type": "image/png"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + picture}},
+            {"type": "document", "source": {"type": "base64", "data": picture}},
+            {"type": "document", "document": {"source": {"bytes": picture.encode()}}},
+        ]
+    )
+    model = ScriptedModel(script=[final_message()])
+    model.invoke([message], config={"callbacks": [LelemonCallbackHandler(client=recording_client)]})
+
+    blocks = recording_client.events[0]["input"][0]["content"]
+    assert blocks[0] == {"type": "text", "text": "revisa esta cartola"}
+    assert blocks[1]["image_url"]["url"] == "[5022 characters left out]"
+    assert blocks[2]["image_url"]["url"] == "[5022 characters left out]"
+    assert blocks[3]["source"]["data"] == "[5000 characters left out]"
+    assert blocks[4]["document"]["source"]["bytes"] == "[5000 bytes left out]"
+
+
+def test_the_root_reports_the_conversation_and_not_the_rest_of_the_state(recording_client):
+    from langchain_core.runnables import RunnableLambda
+
+    def step(state: dict[str, Any]) -> dict[str, Any]:
+        return {"messages": [AIMessage(content="listo")], "files": state["files"]}
+
+    RunnableLambda(step, name="copiloto").invoke(
+        {"messages": [HumanMessage("hola")], "files": {"skill.md": "x" * 100}},
+        config={"callbacks": [LelemonCallbackHandler(client=recording_client)]},
+    )
+
+    root = recording_client.events[0]
+    assert root["input"] == [{"role": "user", "content": "hola"}]
+    assert root["output"] == "listo"
+
+
+def test_chosen_metadata_reaches_model_calls_inside_a_graph_and_inside_a_turn(recording_client):
+    client = TurnClient(recording_client).client
+    turn = client.trace("copiloto")
+    handler = LelemonCallbackHandler(trace=turn, metadata_keys=["id_del_modelo"])
+    alone = ScriptedModel(script=[final_message()], metadata={"id_del_modelo": "clasificador"})
+    inside = ScriptedModel(script=[final_message()], metadata={"id_del_modelo": "respaldo"})
+
+    alone.invoke("hola", config={"callbacks": [handler]})
+    build_agent(inside, [consultar_saldo]).invoke(
+        {"messages": [HumanMessage("hola")]}, config={"callbacks": [handler]}
+    )
+
+    roles = [event["metadata"]["id_del_modelo"] for event in recording_client.events]
+    assert roles == ["clasificador", "respaldo"]
+
+
+def test_without_content_a_failed_tool_message_and_the_reasoning_stay_home(recording_client):
+    @tool
+    def buscar(rut: str) -> str:
+        """Busca un contribuyente."""
+        return "x"
+
+    thinking = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "el rut 12.345.678-5 es de Ana"},
+            {"type": "text", "text": "listo"},
+        ]
+    )
+    handler = LelemonCallbackHandler(client=recording_client, capture_content=False)
+    run_id = __import__("uuid").uuid4()
+
+    ScriptedModel(script=[thinking]).invoke("hola", config={"callbacks": [handler]})
+    handler.on_tool_start({"name": "buscar"}, "12.345.678-5", run_id=run_id)
+    handler.on_tool_end(
+        ToolMessage("no existe 12.345.678-5", tool_call_id="c1", status="error"), run_id=run_id
+    )
+
+    call, failed = recording_client.events
+    assert "12.345.678-5" not in str(recording_client.events)
+    assert "thinking" not in call
+    assert failed["status"] == "error"
+    assert failed["errorMessage"] == "tool returned an error"
+
+
+def test_the_reasoning_is_reported_when_content_is_captured(recording_client):
+    thinking = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "pienso"},
+            {"type": "text", "text": "listo"},
+        ]
+    )
+    handler = LelemonCallbackHandler(client=recording_client)
+
+    ScriptedModel(script=[thinking]).invoke("hola", config={"callbacks": [handler]})
+
+    assert recording_client.events[0]["thinking"] == "pienso"
+    assert recording_client.events[0]["output"] == "listo"
+
+
+def test_a_handler_follows_its_turn_on_whether_to_send_content(recording_client):
+    client = TurnClient(recording_client).client
+    turn = client.trace("copiloto", input="privado", capture_content=False)
+    handler = LelemonCallbackHandler(trace=turn)
+
+    ScriptedModel(script=[final_message()]).invoke("privado", config={"callbacks": [handler]})
+    turn.end(output="privado")
+
+    assert "privado" not in str(recording_client.events)
+    assert [event["spanType"] for event in recording_client.events] == ["llm", "agent"]
+
+
+def test_a_handler_bound_to_a_turn_rejects_its_own_trace_settings(recording_client):
+    client = TurnClient(recording_client).client
+    turn = client.trace("copiloto")
+
+    with pytest.raises(ValueError):
+        LelemonCallbackHandler(trace=turn, session_id="otra")
+    with pytest.raises(ValueError):
+        LelemonCallbackHandler(trace=turn, tags=["x"])
+
+
+def test_whether_to_send_content_is_decided_on_the_turn(recording_client):
+    client = TurnClient(recording_client).client
+    turn = client.trace("copiloto")
+
+    with pytest.raises(ValueError):
+        LelemonCallbackHandler(trace=turn, capture_content=False)

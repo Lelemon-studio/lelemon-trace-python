@@ -9,9 +9,12 @@ import time
 import urllib.error
 import urllib.request
 import weakref
+from collections.abc import Sequence
 from typing import Any
 
 from ._version import __version__
+from .redaction import Redaction, Sanitizer
+from .trace import Trace
 
 logger = logging.getLogger("lelemon_trace")
 
@@ -40,6 +43,7 @@ class LelemonTrace:
         flush_interval: float = 1.0,
         request_timeout: float = 10.0,
         max_pending: int = 10_000,
+        redaction: Redaction | None = None,
         disabled: bool = False,
     ) -> None:
         self._api_key = api_key or os.environ.get("LELEMON_API_KEY") or ""
@@ -49,6 +53,7 @@ class LelemonTrace:
         self._request_timeout = request_timeout
         self._max_pending = max(1, max_pending)
         self._disabled = disabled
+        self._sanitizer = Sanitizer(redaction)
         self._overflowed = False
         self._closed = False
         self._shut_down = False
@@ -78,6 +83,28 @@ class LelemonTrace:
             self._pending.append(event)
             self._ensure_worker()
             self._wakeup.notify_all()
+
+    def trace(
+        self,
+        name: str,
+        *,
+        session_id: str | None = None,
+        user_id: str | None = None,
+        tags: Sequence[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        input: Any = None,
+        capture_content: bool = True,
+    ) -> Trace:
+        return Trace(
+            self,
+            name,
+            session_id=session_id,
+            user_id=user_id,
+            tags=tags,
+            metadata=metadata,
+            input=input,
+            capture_content=capture_content,
+        )
 
     def flush(self, timeout: float | None = None) -> None:
         if not self.enabled:
@@ -161,8 +188,15 @@ class LelemonTrace:
         finally:
             self._sending.release()
 
+    def _encode(self, event: dict[str, Any]) -> str | None:
+        try:
+            return json.dumps(self._sanitizer.event(event), default=str, allow_nan=False)
+        except Exception as error:
+            logger.warning("Lelemon Trace skipped an event it could not encode: %s", error)
+            return None
+
     def _send(self, events: list[dict[str, Any]], time_left: float | None) -> None:
-        encoded = [text for text in map(_encode, events) if text is not None]
+        encoded = [text for text in map(self._encode, events) if text is not None]
         if not encoded:
             return
         timeout = self._request_timeout
@@ -193,14 +227,6 @@ def default_client() -> LelemonTrace:
         if _default_client is None:
             _default_client = LelemonTrace()
         return _default_client
-
-
-def _encode(event: dict[str, Any]) -> str | None:
-    try:
-        return json.dumps(event, default=str, allow_nan=False)
-    except Exception as error:
-        logger.warning("Lelemon Trace skipped an event it could not encode: %s", error)
-        return None
 
 
 def _shutdown_all() -> None:
