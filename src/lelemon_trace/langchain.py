@@ -2,20 +2,21 @@ from __future__ import annotations
 
 import functools
 import logging
-import math
 import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Protocol, TypeVar
+from typing import Any, TypeVar
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import BaseMessage
 from langchain_core.outputs import LLMResult
 
 from .client import default_client
+from .plain import UNCHANGED, Recurse, plain
+from .trace import EventSink, Trace, TraceContext, describe_error, new_id
 
 logger = logging.getLogger("lelemon_trace")
 
@@ -40,26 +41,14 @@ ROLES = {"human": "user", "ai": "assistant", "system": "system", "tool": "tool"}
 CACHE_WRITE_KEYS = ("cache_creation", "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
 STOP_REASON_KEYS = ("stop_reason", "stopReason", "finish_reason")
 PAUSE_EXCEPTIONS = {"GraphBubbleUp"}
-MAX_DEPTH = 40
+CONTENT_FIELDS = ("input", "output", "thinking")
 
 Callback = TypeVar("Callback", bound=Callable[..., Any])
 
 
-class EventSink(Protocol):
-    def capture(self, event: dict[str, Any]) -> None: ...
-
-
-@dataclass
-class _Trace:
-    trace_id: str
-    name: str
-    session_id: str | None
-    user_id: str | None
-
-
 @dataclass
 class _Run:
-    trace: _Trace
+    trace: TraceContext
     kind: str
     span_id: str | None
     parent_span_id: str | None
@@ -67,6 +56,7 @@ class _Run:
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     started_clock: float = field(default_factory=time.monotonic)
     fields: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def elapsed_ms(self) -> int:
         return int((time.monotonic() - self.started_clock) * 1000)
@@ -84,6 +74,8 @@ def _never_raises(callback: Callback) -> Callback:
 
 
 class LelemonCallbackHandler(BaseCallbackHandler):
+    run_inline = True
+
     def __init__(
         self,
         client: EventSink | None = None,
@@ -93,11 +85,27 @@ class LelemonCallbackHandler(BaseCallbackHandler):
         tags: Sequence[str] | None = None,
         metadata: dict[str, Any] | None = None,
         trace_name: str | None = None,
+        trace: Trace | None = None,
+        capture_content: bool | None = None,
+        metadata_keys: Sequence[str] = (),
     ) -> None:
-        self._client: EventSink = client if client is not None else default_client()
+        settings = (session_id, user_id, tags, metadata, trace_name, capture_content)
+        if trace is not None and any(setting is not None for setting in settings):
+            raise ValueError(
+                "With trace=, the session, user, tags, metadata, name and capture_content "
+                "are those of the trace"
+            )
+        if client is None:
+            client = trace.sink if trace is not None else default_client()
+        if capture_content is None:
+            capture_content = trace.capture_content if trace is not None else True
+        self._client: EventSink = client
+        self._turn = trace
+        self._capture_content = capture_content
+        self._metadata_keys = tuple(metadata_keys)
         self._session_id = session_id
         self._user_id = user_id
-        self._tags = list(tags) if tags else None
+        self._tags = tuple(tags or ())
         self._metadata: dict[str, Any] = _plain(metadata) if metadata else {}
         self._trace_name = trace_name
         self._runs: dict[uuid.UUID, _Run] = {}
@@ -126,8 +134,11 @@ class LelemonCallbackHandler(BaseCallbackHandler):
                 _Run(parent.trace, "chain", None, parent.span_id or parent.parent_span_id, ""),
             )
             return
+        if self._turn is not None:
+            self._track(run_id, _Run(self._turn.context, "chain", None, self._turn.span_id, ""))
+            return
         name = self._trace_name or _run_name(serialized, kwargs) or "trace"
-        run = _Run(self._new_trace(name, metadata), "agent", _new_id(), None, name)
+        run = _Run(self._new_trace(name, metadata), "agent", new_id(), None, name)
         run.fields["input"] = _conversation(inputs)
         self._track(run_id, run)
 
@@ -148,7 +159,7 @@ class LelemonCallbackHandler(BaseCallbackHandler):
         if _is_pause(error):
             self._emit(run, "success")
         else:
-            self._emit(run, "error", errorMessage=str(error))
+            self._emit(run, "error", errorMessage=self._describe(error))
 
     @_never_raises
     def on_chat_model_start(
@@ -207,7 +218,7 @@ class LelemonCallbackHandler(BaseCallbackHandler):
         run = self._finish(run_id)
         if run is None:
             return
-        self._emit(run, "error", errorMessage=str(error))
+        self._emit(run, "error", errorMessage=self._describe(error))
 
     @_never_raises
     def on_tool_start(
@@ -239,7 +250,8 @@ class LelemonCallbackHandler(BaseCallbackHandler):
             run.fields["toolCallId"] = call_id
         content = message.content if message is not None else output
         if getattr(message, "status", None) == "error":
-            self._emit(run, "error", output=_plain(content), errorMessage=_text(content))
+            reason = _text(content) if self._capture_content else "tool returned an error"
+            self._emit(run, "error", output=_plain(content), errorMessage=reason)
         else:
             self._emit(run, "success", output=_plain(content))
 
@@ -251,7 +263,7 @@ class LelemonCallbackHandler(BaseCallbackHandler):
         if _is_pause(error):
             self._emit(run, "success")
         else:
-            self._emit(run, "error", errorMessage=str(error))
+            self._emit(run, "error", errorMessage=self._describe(error))
 
     @_never_raises
     def on_retriever_start(
@@ -281,7 +293,7 @@ class LelemonCallbackHandler(BaseCallbackHandler):
         run = self._finish(run_id)
         if run is None:
             return
-        self._emit(run, "error", errorMessage=str(error))
+        self._emit(run, "error", errorMessage=self._describe(error))
 
     def _start_model_call(
         self,
@@ -315,18 +327,29 @@ class LelemonCallbackHandler(BaseCallbackHandler):
         metadata: dict[str, Any] | None,
     ) -> _Run:
         parent = self._find(parent_run_id)
-        if parent is None:
-            return _Run(self._new_trace(name, metadata), kind, _new_id(), None, name)
-        return _Run(parent.trace, kind, _new_id(), parent.span_id or parent.parent_span_id, name)
-
-    def _new_trace(self, name: str, metadata: dict[str, Any] | None) -> _Trace:
         details = metadata or {}
-        return _Trace(
-            trace_id=_new_id(),
+        chosen = {key: _plain(details[key]) for key in self._metadata_keys if key in details}
+        if parent is not None:
+            parent_span_id = parent.span_id or parent.parent_span_id
+            return _Run(parent.trace, kind, new_id(), parent_span_id, name, metadata=chosen)
+        if self._turn is not None:
+            turn = self._turn
+            return _Run(turn.context, kind, new_id(), turn.span_id, name, metadata=chosen)
+        return _Run(self._new_trace(name, metadata), kind, new_id(), None, name, metadata=chosen)
+
+    def _new_trace(self, name: str, metadata: dict[str, Any] | None) -> TraceContext:
+        details = metadata or {}
+        return TraceContext(
+            trace_id=new_id(),
             name=self._trace_name or name,
             session_id=self._session_id or _first(details, SESSION_METADATA_KEYS),
             user_id=self._user_id or _first(details, USER_METADATA_KEYS),
+            tags=self._tags,
+            metadata=self._metadata,
         )
+
+    def _describe(self, error: BaseException) -> str | None:
+        return describe_error(error, self._capture_content)
 
     def _track(self, run_id: uuid.UUID, run: _Run) -> None:
         with self._lock:
@@ -343,34 +366,23 @@ class LelemonCallbackHandler(BaseCallbackHandler):
             return self._runs.pop(run_id, None)
 
     def _emit(self, run: _Run, status: str, **result: Any) -> None:
-        event: dict[str, Any] = {
-            "spanType": run.kind,
-            "name": run.name,
-            "traceId": run.trace.trace_id,
-            "spanId": run.span_id,
-            "status": status,
-            "durationMs": run.elapsed_ms(),
-            "timestamp": run.started_at.isoformat(),
-            "metadata": {**self._metadata, "_traceName": run.trace.name},
-        }
-        if run.kind == "agent":
-            event["provider"] = "agent"
-            event["model"] = run.name
-        if run.parent_span_id:
-            event["parentSpanId"] = run.parent_span_id
-        if run.trace.session_id:
-            event["sessionId"] = run.trace.session_id
-        if run.trace.user_id:
-            event["userId"] = run.trace.user_id
-        if self._tags:
-            event["tags"] = list(self._tags)
-        event.update(run.fields)
-        event.update({key: value for key, value in result.items() if value is not None})
-        self._client.capture(event)
-
-
-def _new_id() -> str:
-    return str(uuid.uuid4())
+        fields = {**run.fields, **result}
+        if not self._capture_content:
+            for name in CONTENT_FIELDS:
+                fields.pop(name, None)
+        self._client.capture(
+            run.trace.event(
+                run.kind,
+                run.name,
+                span_id=run.span_id or new_id(),
+                parent_span_id=run.parent_span_id,
+                status=status,
+                duration_ms=run.elapsed_ms(),
+                started_at=run.started_at,
+                metadata=run.metadata,
+                **fields,
+            )
+        )
 
 
 def _first(values: dict[str, Any], keys: Sequence[str]) -> str | None:
@@ -398,29 +410,27 @@ def _is_pause(error: BaseException) -> bool:
     return any(base.__name__ in PAUSE_EXCEPTIONS for base in type(error).__mro__)
 
 
-def _plain(value: Any, ancestors: tuple[int, ...] = ()) -> Any:
-    if value is None or isinstance(value, (str, int, bool)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if id(value) in ancestors:
-        return "[circular]"
-    if len(ancestors) >= MAX_DEPTH:
-        return "[too deep]"
-    path = (*ancestors, id(value))
-    if isinstance(value, BaseMessage):
-        return _plain_message(value, path)
-    if isinstance(value, dict):
-        return {str(key): _plain(item, path) for key, item in value.items()}
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return [_plain(item, path) for item in value]
-    dump = getattr(value, "model_dump", None)
-    if callable(dump):
-        try:
-            return _plain(dump(), path)
-        except Exception:
-            return str(value)
-    return str(value)
+def _plain(value: Any) -> Any:
+    return plain(value, _convert_message)
+
+
+def _convert_message(value: Any, recurse: Recurse) -> Any:
+    if not isinstance(value, BaseMessage):
+        return UNCHANGED
+    converted: dict[str, Any] = {
+        "role": ROLES.get(value.type, value.type),
+        "content": recurse(value.content),
+    }
+    tool_calls = getattr(value, "tool_calls", None)
+    if tool_calls:
+        converted["tool_calls"] = [
+            {"id": call.get("id"), "name": call.get("name"), "args": recurse(call.get("args"))}
+            for call in tool_calls
+        ]
+    tool_call_id = getattr(value, "tool_call_id", None)
+    if tool_call_id:
+        converted["tool_call_id"] = tool_call_id
+    return converted
 
 
 def _tool_message(output: Any) -> BaseMessage | None:
@@ -435,25 +445,8 @@ def _tool_message(output: Any) -> BaseMessage | None:
     return None
 
 
-def _plain_message(message: BaseMessage, path: tuple[int, ...] = ()) -> dict[str, Any]:
-    plain: dict[str, Any] = {
-        "role": ROLES.get(message.type, message.type),
-        "content": _plain(message.content, path),
-    }
-    tool_calls = getattr(message, "tool_calls", None)
-    if tool_calls:
-        plain["tool_calls"] = [
-            {"id": call.get("id"), "name": call.get("name"), "args": _plain(call.get("args"), path)}
-            for call in tool_calls
-        ]
-    tool_call_id = getattr(message, "tool_call_id", None)
-    if tool_call_id:
-        plain["tool_call_id"] = tool_call_id
-    return plain
-
-
 def _conversation(inputs: Any) -> Any:
-    if isinstance(inputs, dict) and set(inputs) == {"messages"}:
+    if isinstance(inputs, dict) and "messages" in inputs:
         return _plain(inputs["messages"])
     return _plain(inputs)
 
