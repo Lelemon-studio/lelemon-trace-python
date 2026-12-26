@@ -3,6 +3,8 @@ name = "lelemon-trace"
 version = "0.1.0"
 description = "Python SDK for Lelemon Trace: LLM observability for LangChain and LangGraph agents"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 classifiers = ["Private :: Do Not Upload"]
 authors = [{ name = "Lelemon" }]
 keywords = ["llm", "observability", "tracing", "langchain", "langgraph"]

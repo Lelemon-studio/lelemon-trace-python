@@ -1,16 +1,38 @@
 # lelemon-trace
 
-Python SDK for [Lelemon Trace](https://lelemon.dev). It records each turn of a LangChain, LangGraph or deepagents agent as one trace, with a span for every model call and every tool call.
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Typed](https://img.shields.io/badge/typing-strict-informational)](pyproject.toml)
+
+Python SDK for [Lelemon Trace](https://lelemon.dev), the observability platform for LLM applications. It records each turn of a LangChain, LangGraph or deepagents agent as one trace, with a span for every model call and every tool call, and the cost of the turn.
+
+- One callback handler for every turn and every conversation, including concurrent ones.
+- Personal data is redacted before anything leaves the process.
+- No dependencies besides `langchain-core`, and it never raises into your application.
+
+For TypeScript, see [`@lelemon-ai/trace`](https://github.com/Lelemon-studio/lelemondev-sdk).
 
 ## Install
 
-This package is internal. It is not on PyPI; install it from the team repository:
+The package is not on PyPI. Install it from this repository:
 
 ```bash
-uv add "lelemon-trace[langchain] @ git+ssh://git@github.com/Lelemon-studio/lelemon-trace-python.git"
+uv add "lelemon-trace[langchain] @ git+https://github.com/Lelemon-studio/lelemon-trace-python.git"
 ```
 
-Requires Python 3.11 or later and `langchain-core` 1.x.
+or with pip:
+
+```bash
+pip install "lelemon-trace[langchain] @ git+https://github.com/Lelemon-studio/lelemon-trace-python.git"
+```
+
+To pin a version, add `@<commit>` after `.git`. Where git is not available, such as an image build, use the archive of a commit:
+
+```bash
+pip install "lelemon-trace[langchain] @ https://github.com/Lelemon-studio/lelemon-trace-python/archive/<commit>.tar.gz"
+```
+
+Requires Python 3.11 or later and `langchain-core` 1.x. The API key of a project is created at [lelemon.dev](https://lelemon.dev).
 
 ## Trace an agent
 
@@ -174,3 +196,7 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 uv run mypy
 ```
+
+## License
+
+[MIT](LICENSE)
